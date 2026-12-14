@@ -1,0 +1,70 @@
+name: Mapa ES105
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 * * * *'
+  push:
+    paths: ['.github/workflows/es105.yml']
+permissions:
+  contents: write
+concurrency: es105-mapa
+jobs:
+  actualizar:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - name: Descargar solo los datos públicos del mundo 105
+        shell: python
+        run: |
+          import gzip, json, time, urllib.request, urllib.parse
+          from datetime import datetime, timezone
+          from pathlib import Path
+          
+          def read(kind):
+              url = 'https://es105.guerrastribales.es/map/'+kind+'.txt.gz'
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(url,timeout=25) as f:
+                          if urllib.parse.urlparse(f.url).hostname!='es105.guerrastribales.es':
+                              raise ValueError('Redirección inesperada')
+                          raw=f.read(10000001)
+                      if len(raw)>10000000: raise ValueError('Archivo demasiado grande')
+                      if raw[:2]==b'\x1f\x8b': raw=gzip.decompress(raw)
+                      return [r.split(',') for r in raw.decode('utf-8-sig').splitlines() if r]
+                  except Exception:
+                      if attempt==2: raise
+                      time.sleep(8)
+          decode=urllib.parse.unquote_plus
+          def build():
+              tribes=[[int(r[0]),decode(r[2]),decode(r[1]),int(r[6])] for r in read('ally')]
+              players=[[int(r[0]),decode(r[1]),int(r[2]),int(r[4])] for r in read('player')]
+              villages=[[int(r[0]),int(r[2]),int(r[3]),int(r[4]),int(r[5]),decode(r[1])] for r in read('village')]
+              if (len(villages)<8500 or not players or not tribes or
+                  len({(v[1],v[2]) for v in villages})!=len(villages) or
+                  not all(0<=v[1]<1000 and 0<=v[2]<1000 for v in villages)):
+                  raise ValueError('Datos incompletos. Se conserva la última copia.')
+              return dict(world='es105',checked=datetime.now(timezone.utc).isoformat(timespec='seconds'),players=players,villages=villages,tribes=tribes)
+          if __name__=='__main__':
+              data=build()
+              Path('es105.json').write_text(json.dumps(data,ensure_ascii=False,separators=(',',':')),encoding='utf8')
+              print(len(data['villages']),'pueblos')
+      - name: Publicar el mapa en una rama de datos independiente
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q -b mapa-es105
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          gh auth setup-git
+          if git ls-remote --exit-code origin refs/heads/mapa-es105 >/dev/null; then
+            git fetch --depth=1 origin refs/heads/mapa-es105
+            git reset --mixed FETCH_HEAD
+            git show HEAD:es105.json > anterior.json
+            python -c "import json; a,b=[json.load(open(f)) for f in ('anterior.json','es105.json')]; assert a['world']==b['world'] and len(b['villages'])>=len(a['villages'])*.95"
+          fi
+          git add es105.json
+          git commit -qm "Mapa ES105 · $(date -u +%FT%RZ)"
+          git push origin HEAD:refs/heads/mapa-es105
